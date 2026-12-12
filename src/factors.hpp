@@ -5,6 +5,7 @@
 #include <map>
 #include <limits>
 #include <cmath>
+#include <stdexcept>
 #include <cassert>
 #include <iostream>
 
@@ -203,24 +204,45 @@ public:
     }
 };
 
+class TruncationError : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
+struct TruncationMoments {
+    double mean_shift;
+    double variance;
+};
+
 class TruncateFactor : public Factor {
 public:
-    double(*v_func)(double, double);
-    double(*w_func)(double, double);
+    double(*v_func)(double, double) = nullptr;
+    double(*w_func)(double, double) = nullptr;
+    TruncationMoments(*moments_func)(double, double) = nullptr;
     double draw_margin;
 
     TruncateFactor(Variable* var, double(*v_func)(double, double), double(*w_func)(double, double), double draw_margin)
         : Factor({ var }), v_func(v_func), w_func(w_func), draw_margin(draw_margin) {}
 
+    TruncateFactor(Variable* var, TruncationMoments(*moments_func)(double, double), double draw_margin)
+        : Factor({ var }), moments_func(moments_func), draw_margin(draw_margin) {}
+
     double up() override {
         Variable* val = vars[0];
         math::Gaussian msg = (*val) / (*val)[this];
         double sqrt_pi = std::sqrt(msg.pi());
-        double v = v_func(msg.tau() / sqrt_pi, draw_margin * sqrt_pi);
-        double w = w_func(msg.tau() / sqrt_pi, draw_margin * sqrt_pi);
-        double denom = 1.0 - w;
-        double pi = msg.pi() / denom;
-        double tau = (msg.tau() + sqrt_pi * v) / denom;
+        const double diff = msg.tau() / sqrt_pi;
+        const double margin = draw_margin * sqrt_pi;
+        const auto moments = moments_func ? moments_func(diff, margin)
+            : TruncationMoments{v_func(diff, margin), 1.0 - w_func(diff, margin)};
+        if (!std::isfinite(moments.mean_shift) || !std::isfinite(moments.variance) || moments.variance <= 0.0) {
+            throw TruncationError("invalid Gaussian truncation moments");
+        }
+        double pi = msg.pi() / moments.variance;
+        double tau = (msg.tau() + sqrt_pi * moments.mean_shift) / moments.variance;
+        if (!std::isfinite(pi) || !std::isfinite(tau)) {
+            throw TruncationError("non-finite Gaussian truncation update");
+        }
         return val->update_value(this, pi, tau);
     }
 
