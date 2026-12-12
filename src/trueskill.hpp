@@ -4,6 +4,7 @@
 #include <vector>
 #include <cmath>
 #include <algorithm>
+#include <memory>
 #include <stdexcept>
 #include <numeric>
 
@@ -43,10 +44,32 @@ public:
     }
 };
 
+inline TruncationMoments win_truncation(double diff, double draw_margin) {
+    const double x = diff - draw_margin;
+    if (!std::isfinite(x)) {
+        throw TruncationError("non-finite Gaussian win truncation");
+    }
+    if (x < -8.0) {
+        const double lower = -x;
+        // The inverse Mills ratio is lower + 1/(lower + 2/(lower + ...)).
+        // The negative derivative of the fraction is the retained variance.
+        // Compute it directly so the truncation never subtracts a rounded w from 1.
+        double fraction = 0.0;
+        double derivative = 0.0;
+        for (int term = 24; term > 0; --term) {
+            const double denominator = lower + fraction;
+            fraction = term / denominator;
+            derivative = -(fraction * (1.0 + derivative)) / denominator;
+        }
+        return {lower + fraction, -derivative};
+    }
+
+    const double v = trueskill::math::pdf(x) / trueskill::math::cdf(x);
+    return {v, 1.0 - v * (v + x)};
+}
+
 inline double v_win(double diff, double draw_margin) {
-    double x = diff - draw_margin;
-    double denom = trueskill::math::cdf(x);
-    return (std::abs(denom) > DEFAULT_EPSILON) ? (trueskill::math::pdf(x) / denom) : -x;
+    return win_truncation(diff, draw_margin).mean_shift;
 }
 
 inline double v_draw(double diff, double draw_margin) {
@@ -61,13 +84,7 @@ inline double v_draw(double diff, double draw_margin) {
 }
 
 inline double w_win(double diff, double draw_margin) {
-    double x = diff - draw_margin;
-    double v = v_win(diff, draw_margin);
-    double w = v * (v + x);
-    if (0 < w && w < 1) {
-        return w;
-    }
-    throw std::runtime_error("w_win: w is out of range");
+    return 1.0 - win_truncation(diff, draw_margin).variance;
 }
 
 inline double w_draw(double diff, double draw_margin) {
@@ -76,7 +93,7 @@ inline double w_draw(double diff, double draw_margin) {
     double b = -draw_margin - abs_diff;
     double denom = trueskill::math::cdf(a) - trueskill::math::cdf(b);
     if (std::abs(denom) < DEFAULT_EPSILON) {
-        throw std::runtime_error("w_draw: denominator is too small");
+        throw TruncationError("w_draw: denominator is too small");
     }
     double v = v_draw(diff, draw_margin);
     return v * v + (a * trueskill::math::pdf(a) - b * trueskill::math::pdf(b)) / denom;
@@ -245,19 +262,17 @@ public:
         std::vector<Variable> team_diff_vars(rating_group_size - 1);
         std::vector<std::size_t> team_sizes = _team_sizes(sorted_rating_groups);
 
-        std::vector<PriorFactor*> rating_layer;
+        std::vector<std::unique_ptr<PriorFactor>> rating_layer;
         for (size_t i = 0; i < size; ++i) {
-            auto* pf = new PriorFactor(&rating_vars[i], flatten_ratings[i], _tau);
-            rating_layer.push_back(pf);
+            rating_layer.push_back(std::make_unique<PriorFactor>(&rating_vars[i], flatten_ratings[i], _tau));
         }
 
-        std::vector<LikelihoodFactor*> perf_layer;
+        std::vector<std::unique_ptr<LikelihoodFactor>> perf_layer;
         for (size_t i = 0; i < size; ++i) {
-            auto* lf = new LikelihoodFactor(&rating_vars[i], &perf_vars[i], _beta * _beta);
-            perf_layer.push_back(lf);
+            perf_layer.push_back(std::make_unique<LikelihoodFactor>(&rating_vars[i], &perf_vars[i], _beta * _beta));
         }
 
-        std::vector<SumFactor*> team_perf_layer;
+        std::vector<std::unique_ptr<SumFactor>> team_perf_layer;
         for (size_t team = 0; team < rating_group_size; ++team) {
             size_t start = (team > 0) ? team_sizes[team - 1] : 0;
             size_t end = team_sizes[team];
@@ -269,24 +284,25 @@ public:
             for (size_t i = start; i < end; ++i) {
                 coeffs.push_back(flatten_weights[i]);
             }
-            auto* sf = new SumFactor(&team_perf_vars[team], child_perf_vars, coeffs);
-            team_perf_layer.push_back(sf);
+            team_perf_layer.push_back(std::make_unique<SumFactor>(&team_perf_vars[team], child_perf_vars, coeffs));
         }
 
-        std::vector<SumFactor*> team_diff_layer;
+        std::vector<std::unique_ptr<SumFactor>> team_diff_layer;
         for (size_t team = 0; team < rating_group_size - 1; ++team) {
-            auto* sf = new SumFactor(&team_diff_vars[team], {&team_perf_vars[team], &team_perf_vars[team + 1]}, {1, -1});
-            team_diff_layer.push_back(sf);
+            team_diff_layer.push_back(std::make_unique<SumFactor>(
+                &team_diff_vars[team], std::vector<Variable*>{&team_perf_vars[team], &team_perf_vars[team + 1]},
+                std::vector<double>{1, -1}));
         }
 
-        std::vector<TruncateFactor*> trunc_layer;
+        std::vector<std::unique_ptr<TruncateFactor>> trunc_layer;
         for (size_t x = 0; x < team_diff_vars.size(); ++x) {
             int rg_size = static_cast<int>(sorted_rating_groups[x].size() + sorted_rating_groups[x + 1].size());
             double draw_margin = calc_draw_margin(_draw_probability, rg_size, _beta);
-            auto v_func = (sorted_ranks[x] == sorted_ranks[x + 1]) ? v_draw : v_win;
-            auto w_func = (sorted_ranks[x] == sorted_ranks[x + 1]) ? w_draw : w_win;
-            auto* tf = new TruncateFactor(&team_diff_vars[x], v_func, w_func, draw_margin);
-            trunc_layer.push_back(tf);
+            if (sorted_ranks[x] == sorted_ranks[x + 1]) {
+                trunc_layer.push_back(std::make_unique<TruncateFactor>(&team_diff_vars[x], v_draw, w_draw, draw_margin));
+            } else {
+                trunc_layer.push_back(std::make_unique<TruncateFactor>(&team_diff_vars[x], win_truncation, draw_margin));
+            }
         }
 
         for (auto& f : rating_layer) {

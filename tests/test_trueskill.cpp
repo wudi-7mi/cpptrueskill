@@ -20,6 +20,46 @@ TEST_CASE("vw function tests") {
     CHECK(w_d == doctest::Approx(0.923058));
 }
 
+TEST_CASE("Winning Gaussian truncation preserves the variance in either tail") {
+    for (const double x : {-4.75, -6.01, -8.0, -8.0001, -12.0, -30.0}) {
+        const auto reference_v = pdf(x) / cdf(x);
+        const auto reference_variance = 1.0 - reference_v * (reference_v + x);
+        const auto moments = win_truncation(x, 0.0);
+        CHECK(moments.mean_shift == doctest::Approx(reference_v).epsilon(1e-9));
+        CHECK(moments.variance == doctest::Approx(reference_variance).epsilon(1e-9));
+        CHECK(moments.variance > 0.0);
+        CHECK(w_win(x, 0.0) < 1.0);
+    }
+    CHECK(win_truncation(-40.0, 0.0).variance == doctest::Approx(0.0006226684));
+    CHECK(win_truncation(-1e6, 0.0).variance * 1e12 == doctest::Approx(1.0));
+    CHECK(win_truncation(40.0, 0.0).variance == 1.0);
+    CHECK(w_win(40.0, 0.0) == 0.0);
+    CHECK_THROWS_AS(win_truncation(trueskill::inf, 0.0), TruncationError);
+}
+
+TEST_CASE("Rating a one-versus-three upset returns all four ratings") {
+    TrueSkill ts;
+    const std::vector<std::vector<Rating>> teams = {
+        {{21.5, 2.0}},
+        {{28.7, 1.9}, {24.9, 1.7}, {21.7, 1.8}}
+    };
+    const auto result = ts.rate(teams, {1, 2});
+    REQUIRE(result.size() == 2);
+    REQUIRE(result[0].size() == 1);
+    REQUIRE(result[1].size() == 3);
+    CHECK(result[0][0].mu() > teams[0][0].mu());
+    for (size_t i = 0; i < result[1].size(); ++i) {
+        CHECK(result[1][i].mu() < teams[1][i].mu());
+    }
+    for (const auto& side : result) {
+        for (const auto& player : side) {
+            CHECK(std::isfinite(player.mu()));
+            CHECK(std::isfinite(player.sigma()));
+            CHECK(player.sigma() > 0.0);
+        }
+    }
+}
+
 TEST_CASE("Quality and rate 1vs1 test") {
 
     SUBCASE("1v1 win") {
